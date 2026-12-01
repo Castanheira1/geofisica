@@ -34,9 +34,10 @@ def _processar(monkeypatch_ctx_fn, lat=-6.06, lon=-50.18, mag=26500.0):
 
 def test_sem_dados_nao_fabrica_confianca():
     ctx = _processar(_ctx_vazio)
-    assert ctx.completude_dados == 0.0
-    assert ctx.incerteza == 1.0
-    assert ctx.decisao.confianca == 0.0
+    # Só a magnetometria existe (IGRF, sem correção diurna): a confiança é baixa.
+    assert ctx.completude_dados <= 0.3
+    assert ctx.incerteza >= 0.7
+    assert ctx.decisao.confianca <= 0.3
     assert ctx.decisao.acao == "BAIXA_PRIORIDADE"
 
 

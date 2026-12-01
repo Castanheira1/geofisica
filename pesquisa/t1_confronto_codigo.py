@@ -1,4 +1,6 @@
-"""Teste das 4 criticas do texto contra o codigo real do repositorio."""
+"""HISTORICO: diagnostico do codigo no commit 5a28eb6 (ANTES das correcoes).
+Os defeitos aqui medidos foram corrigidos; a regressao vive em tests/test_correcoes.py.
+Para reproduzir: git checkout 5a28eb6 -- . && python pesquisa/t1_confronto_codigo.py"""
 import sys, os, types
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np

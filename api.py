@@ -184,6 +184,8 @@ async def processar_leitura(
             lon=leitura.longitude,
             mag_nt=leitura.mag_nt,
             usar_ia=config.USAR_IA,
+            timestamp=leitura.timestamp,
+            altitude_m=leitura.altitude or 0.0,
         )
         resumo = ctx.resumo()
 

@@ -6,13 +6,17 @@ from datetime import datetime
 import json
 from pathlib import Path
 
+# Anomalia residual mínima (|nT|) para uma célula contar como anomalia persistente.
+LIMIAR_ANOMALIA_NT = 50.0
+
+
 @dataclass
 class LeituraHistorica:
     id: str
     timestamp: datetime
     latitude: float
     longitude: float
-    mag_nt: float
+    mag_nt: float          # ANOMALIA residual (nT), não o campo total
     synapse_index: float
     risk_tier: str
 
@@ -89,7 +93,9 @@ class MemoriaEspacial:
         total, dias = len(cel.leituras), cel.dias_distintos()
         
         consistencia = max(0, 1 - abs(mag_atual - media_mag) / (std_mag * 3)) if std_mag > 0 else 0.8
-        anomalia = dias >= 2 and media_syn >= 50 and consistencia >= 0.6
+        # Persistência = a MESMA anomalia medida em >= 2 dias distintos, estável e acima
+        # do limiar. Não usa o synapse anterior (isso seria o sistema confirmando a si mesmo).
+        anomalia = dias >= 2 and abs(media_mag) >= LIMIAR_ANOMALIA_NT and consistencia >= 0.6
         
         if total >= 3:
             ordenadas = sorted(cel.leituras, key=lambda x: x.timestamp)
@@ -99,7 +105,8 @@ class MemoriaEspacial:
         else:
             tendencia = 'insuficiente'
         
-        fator = 1.3 if anomalia and dias >= 3 else 1.15 if anomalia else 0.8 if consistencia < 0.4 else 1.0
+        # O fator só pode PENALIZAR leituras inconsistentes; nunca inflar o score.
+        fator = 0.8 if consistencia < 0.4 else 1.0
         
         return AnaliseEspacial(lat, lon, total, dias, media_mag, std_mag, media_syn, anomalia, consistencia, tendencia, fator)
     

@@ -13,7 +13,8 @@ from metalogenic_context import analisar_metalogenia, AnaliseMetalogenica, TipoD
 from spatial_memory import memoria, AnaliseEspacial
 from ai_interpreter import interpretar_ponto, criar_contexto, InterpretacaoGeologica
 from mag_preprocessing import MagPreProcessor, MagPoint
-from mag_anomaly import anomalia_residual, AnomaliaPontual
+from datetime import datetime, timezone
+from mag_anomaly import anomalia_residual, AnomaliaPontual, igrf_total_nt
 
 @dataclass
 class DecisaoFinal:
@@ -35,6 +36,7 @@ class WorldContext:
     anomalia_nt: float = 0.0
     anomalia_confiavel: bool = False
     baseline_metodo: str = 'indisponivel'
+    baseline_diurna: bool = False   # True só se a variação diurna foi corrigida
 
     geologico: Optional[ContextoGeologico] = None
     metalogenico: Optional[AnaliseMetalogenica] = None
@@ -88,7 +90,8 @@ class WorldModel:
         self.preprocessor = MagPreProcessor()
         self.buffer_pontos = [] # Para micronivelamento em tempo real
     
-    async def processar(self, lat: float, lon: float, mag_nt: float, timestamp: str = '') -> WorldContext:
+    async def processar(self, lat: float, lon: float, mag_nt: float, timestamp: str = '',
+                        altitude_m: float = 0.0) -> WorldContext:
         # 1. Pré-processamento e Filtragem
         # Adiciona ao buffer para análise de contexto local
         ponto_atual = MagPoint(id=f"TMP-{timestamp}", latitude=lat, longitude=lon, mag_nt=mag_nt)
@@ -99,20 +102,30 @@ class WorldModel:
         if len(self.buffer_pontos) >= 5:
             # Remove spikes e aplica filtro de mediana no buffer local
             pontos_limpos = self.preprocessor.remover_spikes(self.buffer_pontos)
-            res = self.preprocessor.processar_completo(pontos_limpos, filtros=['mediana'])
-            if 'mediana' in res['filtrados']:
-                mag_filtrado = res['filtrados']['mediana'][-1].mag_filtered
+            # A interpolação em grade exige geometria não degenerada. Sensor parado
+            # (mesma coordenada repetida) fazia o scipy levantar QhullError e derrubava
+            # o processamento; nesse caso usa-se a mediana simples das últimas leituras.
+            posicoes = {(round(p.latitude, 6), round(p.longitude, 6)) for p in pontos_limpos}
+            mag_filtrado = float(np.median([p.mag_nt for p in pontos_limpos[-5:]]))
+            if len(posicoes) >= 3:
+                try:
+                    res = self.preprocessor.processar_completo(pontos_limpos, filtros=['mediana'])
+                    if 'mediana' in res['filtrados']:
+                        mag_filtrado = res['filtrados']['mediana'][-1].mag_filtered
+                except Exception:
+                    logger.warning("Filtro em grade falhou; usando mediana simples.", exc_info=True)
             
             # Mantém buffer pequeno para performance
             if len(self.buffer_pontos) > 50:
                 self.buffer_pontos.pop(0)
 
-        # 1b. Anomalia RESIDUAL. O baseline regional é estimado pela mediana do
-        # buffer local; isto realça variações de curto comprimento de onda, mas
-        # NÃO substitui a remoção do IGRF (sinalizado em baseline_metodo). É a
-        # anomalia, não o campo total, que entra no resto da análise.
+        # 1b. Anomalia RESIDUAL = campo - IGRF. O IGRF (ppigrf) é o baseline confiável.
+        # Sem ele, cai-se na mediana local do buffer, que NÃO é confiável: ela
+        # absorve anomalias mais largas que a janela (ver mag_anomaly.anomalia_residual).
+        # A variação diurna só é subtraída se houver base; senão fica sinalizada.
+        igrf = igrf_total_nt(lat, lon, altitude_m, self._data_da_leitura(timestamp))
         janela = [p.mag_nt for p in self.buffer_pontos]
-        anomalia = anomalia_residual(mag_filtrado, janela_local_nt=janela)
+        anomalia = anomalia_residual(mag_filtrado, baseline_nt=igrf, janela_local_nt=janela)
 
         ctx = WorldContext(
             latitude=lat,
@@ -122,6 +135,7 @@ class WorldModel:
             anomalia_nt=anomalia.anomalia_nt,
             anomalia_confiavel=anomalia.confiavel,
             baseline_metodo=anomalia.baseline_metodo,
+            baseline_diurna=anomalia.diurna_corrigida,
             timestamp=timestamp or str(int(asyncio.get_event_loop().time()))
         )
 
@@ -150,7 +164,7 @@ class WorldModel:
         ctx.synapse_index = self._calcular_synapse(ctx)
 
         # 5. Memória Espacial e Persistência
-        ctx.espacial = memoria.analisar(lat, lon, mag_filtrado, ctx.synapse_index)
+        ctx.espacial = memoria.analisar(lat, lon, ctx.anomalia_nt, ctx.synapse_index)
         
         # Ajuste por persistência temporal
         ctx.synapse_ajustado = ctx.synapse_index * ctx.espacial.fator_confianca
@@ -166,7 +180,7 @@ class WorldModel:
         memoria.registrar(
             id=f"PT-{ctx.timestamp}",
             lat=lat, lon=lon,
-            mag_nt=mag_filtrado,
+            mag_nt=ctx.anomalia_nt,   # a memória guarda a ANOMALIA, não o campo total
             synapse=ctx.synapse_ajustado,
             tier=ctx.risk_tier
         )
@@ -199,55 +213,67 @@ class WorldModel:
         
         return ctx
     
-    def _avaliar_completude(self, ctx: WorldContext, cu, au, dist_estrut: float) -> float:
-        """Fração (0-1) da evidência esperada que está realmente presente.
-        Honestidade: pontuar alto com pouco dado é enganoso."""
-        presentes = 0
-        total = 4
-        if ctx.anomalia_confiavel:                 # baseline magnético decente
-            presentes += 1
-        if (cu is not None) or (au is not None):   # geoquímica
-            presentes += 1
-        if dist_estrut is not None and dist_estrut < 50000:  # estrutura mapeada
-            presentes += 1
-        if ctx.geologico and ctx.geologico.litologia.codigo:  # litologia conhecida
-            presentes += 1
-        return round(presentes / total, 3)
+    @staticmethod
+    def _data_da_leitura(timestamp: str) -> datetime:
+        try:
+            return datetime.fromisoformat(str(timestamp).replace('Z', '+00:00'))
+        except (ValueError, TypeError):
+            return datetime.now(timezone.utc)
+
+    # Pesos das 4 classes de evidência na confiança (somam 1.0).
+    _W_MAG, _W_GEOQ, _W_ESTRUT, _W_LIT = 0.30, 0.25, 0.20, 0.25
+
+    def _qualidades(self, ctx: WorldContext) -> Dict[str, float]:
+        """Qualidade (0-1) de cada classe de evidência — presença E confiabilidade."""
+        # Magnetometria: só o IGRF é baseline confiável; sem correção diurna, ×0.8.
+        q_mag = {'igrf': 1.0, 'regional_local': 0.3, 'igrf_aprox': 0.1}.get(ctx.baseline_metodo, 0.0)
+        if ctx.baseline_metodo == 'igrf' and not ctx.baseline_diurna:
+            q_mag *= 0.8
+
+        g = ctx.geologico
+        q_geoq = q_estr = q_lit = 0.0
+        if g:
+            gq = g.geoquimica
+            if gq.cu_ppm is not None or gq.au_ppb is not None:
+                n = sum(v is not None for v in (gq.cu_ppm, gq.au_ppb, gq.fe_pct, gq.ag_ppm, gq.as_ppm))
+                q_geoq = n / (n + len(gq.descartados))          # descartes = dado suspeito
+                q_geoq /= 1.0 + max(gq.distancia_m, 0.0) / 5000.0  # amostra distante representa pouco
+            d = g.distancia_estrutura_m()
+            q_estr = 1.0 if d <= 5000 else max(0.0, 1.0 - (d - 5000.0) / 45000.0)
+            if g.litologia.codigo:
+                q_lit = 0.6   # litologia 1:2.500.000 = contexto regional, não detalhe de alvo
+        return {'mag': q_mag, 'geoq': q_geoq, 'estr': q_estr, 'lit': q_lit}
+
+    def _avaliar_completude(self, ctx: WorldContext, cu=None, au=None, dist_estrut=None) -> float:
+        """Completude (0-1) PONDERADA POR QUALIDADE da evidência. Dado presente mas
+        suspeito (descartes, amostra distante, baseline fraco) conta menos."""
+        q = self._qualidades(ctx)
+        c = (self._W_MAG * q['mag'] + self._W_GEOQ * q['geoq']
+             + self._W_ESTRUT * q['estr'] + self._W_LIT * q['lit'])
+        return round(c, 3)
 
     def _calcular_incerteza(self, ctx: WorldContext) -> float:
-        """Incerteza (0-1, 1 = máxima). Cai com mais dado e com persistência
-        temporal (evidência repetida em dias distintos)."""
-        inc = 1.0 - 0.85 * ctx.completude_dados
-        if not ctx.anomalia_confiavel:
-            inc = min(1.0, inc + 0.1)
+        """Incerteza (0-1, 1 = máxima) = 1 - completude ponderada por qualidade.
+        Repetição em dias distintos de uma anomalia ACIMA do limiar eleva só a
+        qualidade magnética (média da variação diurna), nunca via score próprio."""
+        comp = ctx.completude_dados
         if ctx.espacial and getattr(ctx.espacial, 'anomalia_persistente', False):
-            inc *= 0.7
-        return round(min(1.0, max(0.05, inc)), 3)
+            comp += 0.2 * self._W_MAG
+        return round(min(1.0, max(0.05, 1.0 - comp)), 3)
 
     def _calcular_synapse(self, ctx: WorldContext) -> float:
         """Favorabilidade RELATIVA (0-100) para priorização — NÃO é probabilidade
         de minério nem veredito. Usa a ANOMALIA residual (via análise metalogênica,
         que já compara anomalia + polaridade) e a geoquímica, amortecido pela
         completude do dado. Ver RELATORIO_TECNICO.md §1/§2."""
-        # Componente metalogênica (anomalia + estrutura + litologia já ponderadas): 65%
+        # Geoquímica (Cu/Au) entra UMA vez, dentro do score metalogenético (30% dele).
+        # Antes havia um termo direto adicional de até +35 pts: a mesma evidência
+        # contada duas vezes levava um alvo a T1 só com geoquímica.
         s_metal = ctx.metalogenico.score_maximo if ctx.metalogenico else 0.0
-        score = s_metal * 65.0
+        score = s_metal * 100.0
 
-        # Componente geoquímica direta: 35%
-        if ctx.geologico:
-            geoq = 0.0
-            cu = ctx.geologico.geoquimica.cu_ppm
-            au = ctx.geologico.geoquimica.au_ppb
-            if cu:
-                if cu > 500: geoq += 20
-                elif cu > 100: geoq += 10
-            if au:
-                if au > 100: geoq += 15
-                elif au > 20: geoq += 7
-            score += min(35.0, geoq)
-
-        # Amortecimento por completude: com pouco dado, puxa a favorabilidade
-        # em direção ao "background" para não fabricar confiança.
+        # Amortecimento por completude ponderada por qualidade: com pouco dado,
+        # puxa a favorabilidade em direção ao "background".
         score *= (0.55 + 0.45 * ctx.completude_dados)
         return min(100.0, max(0.0, score))
     
@@ -274,6 +300,8 @@ class WorldModel:
         ressalvas = []
         if not ctx.anomalia_confiavel:
             ressalvas.append("anomalia mag. com baseline aproximado (sem IGRF)")
+        elif not ctx.baseline_diurna:
+            ressalvas.append("sem correção de variação diurna")
         if tipo == TipoDeposito.IOCG:
             ressalvas.append("IOCG pode ser máximo (magnetita) OU mínimo (hematita) magnético — requer gravimetria")
         if ctx.completude_dados < 0.75:
@@ -317,7 +345,8 @@ class WorldModel:
 _MODELO_SINGLETON: Optional[WorldModel] = None
 
 
-async def processar_ponto(lat: float, lon: float, mag_nt: float, usar_ia: bool = True) -> WorldContext:
+async def processar_ponto(lat: float, lon: float, mag_nt: float, usar_ia: bool = True,
+                          timestamp: str = '', altitude_m: float = 0.0) -> WorldContext:
     """Mantém um WorldModel por PROCESSO para que o buffer de micronivelamento e a
     memória espacial PERSISTAM entre requisições (antes recriava-se a cada chamada,
     zerando o buffer e a persistência temporal).
@@ -329,4 +358,4 @@ async def processar_ponto(lat: float, lon: float, mag_nt: float, usar_ia: bool =
     global _MODELO_SINGLETON
     if _MODELO_SINGLETON is None or _MODELO_SINGLETON.usar_ia != usar_ia:
         _MODELO_SINGLETON = WorldModel(usar_ia=usar_ia)
-    return await _MODELO_SINGLETON.processar(lat, lon, mag_nt)
+    return await _MODELO_SINGLETON.processar(lat, lon, mag_nt, timestamp=timestamp, altitude_m=altitude_m)

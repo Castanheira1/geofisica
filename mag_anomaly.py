@@ -34,9 +34,16 @@ e isso é sinalizado no resultado (`baseline_metodo`).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from functools import lru_cache
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
+
+try:  # IGRF real (Alken et al.); opcional — sem ele o baseline NÃO é confiável
+    import ppigrf as _ppigrf
+except ImportError:  # pragma: no cover
+    _ppigrf = None
 
 # IGRF aproximado do campo total para a região de Carajás (~ -6 lat, -50 lon),
 # época ~2020-2025, ao nível do solo. Usado APENAS como baseline padrão quando
@@ -51,7 +58,8 @@ class AnomaliaPontual:
     baseline_nt: float
     anomalia_nt: float            # campo_total - baseline (residual)
     baseline_metodo: str          # 'igrf', 'regional_local' ou 'igrf_aprox'
-    confiavel: bool               # False se baseline é grosseiro (poucos pontos / aprox)
+    confiavel: bool               # False se baseline é grosseiro (mediana local / aprox)
+    diurna_corrigida: bool = False  # True só se a variação diurna foi subtraída
 
     def resumo(self) -> dict:
         return {
@@ -63,49 +71,67 @@ class AnomaliaPontual:
         }
 
 
+@lru_cache(maxsize=4096)
+def _igrf_cache(lat_r: float, lon_r: float, alt_km: float, dia: str) -> Optional[float]:
+    if _ppigrf is None:
+        return None
+    t = datetime.fromisoformat(dia)
+    be, bn, bu = (float(np.asarray(v).ravel()[0]) for v in _ppigrf.igrf(lon_r, lat_r, alt_km, t))
+    return float(np.sqrt(be * be + bn * bn + bu * bu))
+
+
+def igrf_total_nt(lat: float, lon: float, altitude_m: float = 0.0,
+                  data: Optional[datetime] = None) -> Optional[float]:
+    """Intensidade total do IGRF (nT) no ponto/época, ou None se `ppigrf` ausente.
+
+    Cache por célula de ~1 km e por dia (a variação secular é de ~dezenas de nT/ano).
+    """
+    if _ppigrf is None:
+        return None
+    d = data or datetime.now(timezone.utc)
+    d = d.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+    return _igrf_cache(round(lat, 2), round(lon, 2), round(max(altitude_m, 0.0) / 1000.0, 1), d.isoformat())
+
+
+igrf_total_nt.cache_clear = _igrf_cache.cache_clear  # type: ignore[attr-defined]
+
+
 def anomalia_residual(
     campo_total_nt: float,
     baseline_nt: Optional[float] = None,
     janela_local_nt: Optional[Sequence[float]] = None,
+    variacao_diurna_nt: Optional[float] = None,
 ) -> AnomaliaPontual:
-    """Calcula a anomalia residual = campo total - baseline.
+    """Calcula a anomalia residual = campo total - baseline - variação diurna.
 
     Ordem de preferência do baseline:
-      1. `baseline_nt` explícito (idealmente o IGRF do ponto via modelo).
-      2. mediana de `janela_local_nt` (baseline regional local) — aproximação
-         válida para realçar variações de curto comprimento de onda dentro de
-         um levantamento pequeno, mas NÃO é o IGRF.
-      3. IGRF aproximado de Carajás (grosseiro) — resultado marcado como NÃO
-         confiável.
+      1. `baseline_nt` explícito (IGRF do ponto, ver `igrf_total_nt`) — ÚNICO
+         caso marcado como confiável.
+      2. mediana de `janela_local_nt`. NÃO é confiável: a mediana de uma janela
+         curta absorve anomalias de comprimento de onda maior que a janela
+         (medido: com janela de 50 pts a 10 m, uma anomalia de 1 km perde ~66% da
+         amplitude, e uma de 4 km perde ~90%).
+      3. IGRF aproximado de Carajás (grosseiro) — NÃO confiável.
 
-    A anomalia (e não o campo total) é a quantidade interpretável.
+    `variacao_diurna_nt`: variação diurna medida numa base fixa no mesmo instante
+    (opcional). Sem ela, `diurna_corrigida=False` — em baixa latitude a variação
+    diurna pode chegar a dezenas de nT.
     """
+    diurna = float(variacao_diurna_nt) if variacao_diurna_nt is not None else 0.0
+    corrigida = variacao_diurna_nt is not None
+
     if baseline_nt is not None:
-        return AnomaliaPontual(
-            campo_total_nt=campo_total_nt,
-            baseline_nt=baseline_nt,
-            anomalia_nt=campo_total_nt - baseline_nt,
-            baseline_metodo="igrf",
-            confiavel=True,
-        )
+        return AnomaliaPontual(campo_total_nt, baseline_nt, campo_total_nt - baseline_nt - diurna,
+                               "igrf", True, corrigida)
 
     if janela_local_nt is not None and len(janela_local_nt) >= 8:
         base = float(np.median(np.asarray(janela_local_nt, dtype=float)))
-        return AnomaliaPontual(
-            campo_total_nt=campo_total_nt,
-            baseline_nt=base,
-            anomalia_nt=campo_total_nt - base,
-            baseline_metodo="regional_local",
-            confiavel=True,
-        )
+        return AnomaliaPontual(campo_total_nt, base, campo_total_nt - base - diurna,
+                               "regional_local", False, corrigida)
 
-    return AnomaliaPontual(
-        campo_total_nt=campo_total_nt,
-        baseline_nt=IGRF_CARAJAS_NT_APROX,
-        anomalia_nt=campo_total_nt - IGRF_CARAJAS_NT_APROX,
-        baseline_metodo="igrf_aprox",
-        confiavel=False,
-    )
+    return AnomaliaPontual(campo_total_nt, IGRF_CARAJAS_NT_APROX,
+                           campo_total_nt - IGRF_CARAJAS_NT_APROX - diurna,
+                           "igrf_aprox", False, corrigida)
 
 
 # ---------------------------------------------------------------------------

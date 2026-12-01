@@ -9,3 +9,4 @@ scipy==1.17.1
 scikit-learn==1.5.2
 openai==2.41.1
 pyproj==3.7.2
+ppigrf==2.1.0
