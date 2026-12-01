@@ -31,19 +31,28 @@ def run(strategy, k):
     else:
         seed = [np.argmin(np.abs(CAND[:,0]-x)+np.abs(CAND[:,1]-y)) for x in (-600,0,600) for y in (-600,0,600)]  # 9 iniciais comuns
         sel = list(seed)
+    # Mesmo ruído por estação e fonte em todas as estratégias.
+    noise = np.random.default_rng(100000 + int(k)).normal(0, SM, len(CAND))
     lw = np.zeros(K)
     def atualiza(i):
         nonlocal lw
-        d = truth[i] + rng.normal(0, SM)
+        d = truth[i] + noise[i]
         lw += -0.5*((PRED[:, i] - d)/SM)**2
     for i in sel: atualiza(i)
     if strategy != "regular":
         while len(sel) < N:
-            if strategy == "aleatorio": i = rng.integers(len(CAND))
+            if strategy == "aleatorio": i = int(rng.choice(np.setdiff1d(ALL, sel)))
             else:
-                _, w = ess(lw)
-                mu = w @ PRED; var = w @ (PRED - mu)**2                  # variancia preditiva por candidato
-                var[sel] = -1; i = int(np.argmax(var))
+                n_ef, w = ess(lw)
+                if n_ef < 20:
+                    # Posterior degenerado: não fingir ganho de informação confiável.
+                    # Exploração espacial maximin, provisória; não resolve a degeneração.
+                    dist2 = ((CAND[:, None, :] - CAND[sel][None, :, :])**2).sum(axis=2).min(axis=1)
+                    dist2[sel] = -1
+                    i = int(np.argmax(dist2))
+                else:
+                    mu = w @ PRED; var = w @ (PRED - mu)**2
+                    var[sel] = -1; i = int(np.argmax(var))
             sel.append(i); atualiza(i)
     n_ef, w = ess(lw)
     ex, ey, ez = w@x0, w@y0, w@z

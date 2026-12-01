@@ -66,6 +66,8 @@ class WorldContext:
             'anomalia_nt': self.anomalia_nt,
             'anomalia_confiavel': self.anomalia_confiavel,
             'baseline_metodo': self.baseline_metodo,
+            'baseline_diurna': self.baseline_diurna,
+            'incerteza_tipo': 'indice_heuristico_nao_calibrado',
             'cprm_litologia': self.geologico.litologia.nome if self.geologico else None,
             'cprm_cu_ppm': self.geologico.geoquimica.cu_ppm if self.geologico else None,
             'cprm_au_ppb': self.geologico.geoquimica.au_ppb if self.geologico else None,
@@ -91,10 +93,12 @@ class WorldModel:
         self.buffer_pontos = [] # Para micronivelamento em tempo real
     
     async def processar(self, lat: float, lon: float, mag_nt: float, timestamp: str = '',
-                        altitude_m: float = 0.0) -> WorldContext:
+                        altitude_m: float = 0.0, variacao_diurna_nt: Optional[float] = None,
+                        leitura_id: Optional[str] = None) -> WorldContext:
+        instante = self._data_da_leitura(timestamp)
         # 1. Pré-processamento e Filtragem
         # Adiciona ao buffer para análise de contexto local
-        ponto_atual = MagPoint(id=f"TMP-{timestamp}", latitude=lat, longitude=lon, mag_nt=mag_nt)
+        ponto_atual = MagPoint(id=leitura_id or f"TMP-{instante.isoformat()}", latitude=lat, longitude=lon, mag_nt=mag_nt)
         self.buffer_pontos.append(ponto_atual)
         
         # Se tivermos pontos suficientes, aplicamos micronivelamento
@@ -123,9 +127,10 @@ class WorldModel:
         # Sem ele, cai-se na mediana local do buffer, que NÃO é confiável: ela
         # absorve anomalias mais largas que a janela (ver mag_anomaly.anomalia_residual).
         # A variação diurna só é subtraída se houver base; senão fica sinalizada.
-        igrf = igrf_total_nt(lat, lon, altitude_m, self._data_da_leitura(timestamp))
+        igrf = igrf_total_nt(lat, lon, altitude_m, instante)
         janela = [p.mag_nt for p in self.buffer_pontos]
-        anomalia = anomalia_residual(mag_filtrado, baseline_nt=igrf, janela_local_nt=janela)
+        anomalia = anomalia_residual(mag_filtrado, baseline_nt=igrf, janela_local_nt=janela,
+                                    variacao_diurna_nt=variacao_diurna_nt)
 
         ctx = WorldContext(
             latitude=lat,
@@ -136,7 +141,7 @@ class WorldModel:
             anomalia_confiavel=anomalia.confiavel,
             baseline_metodo=anomalia.baseline_metodo,
             baseline_diurna=anomalia.diurna_corrigida,
-            timestamp=timestamp or str(int(asyncio.get_event_loop().time()))
+            timestamp=instante.isoformat()
         )
 
         # 2. Enriquecimento Geológico (CPRM)
@@ -178,11 +183,12 @@ class WorldModel:
 
         # Registro na memória
         memoria.registrar(
-            id=f"PT-{ctx.timestamp}",
+            id=leitura_id or f"PT-{ctx.timestamp}",
             lat=lat, lon=lon,
             mag_nt=ctx.anomalia_nt,   # a memória guarda a ANOMALIA, não o campo total
             synapse=ctx.synapse_ajustado,
-            tier=ctx.risk_tier
+            tier=ctx.risk_tier,
+            timestamp=instante
         )
         
         # 7. Interpretação por IA (Claude)
@@ -216,7 +222,8 @@ class WorldModel:
     @staticmethod
     def _data_da_leitura(timestamp: str) -> datetime:
         try:
-            return datetime.fromisoformat(str(timestamp).replace('Z', '+00:00'))
+            d = datetime.fromisoformat(str(timestamp).replace('Z', '+00:00'))
+            return d.astimezone(timezone.utc) if d.tzinfo else d.replace(tzinfo=timezone.utc)
         except (ValueError, TypeError):
             return datetime.now(timezone.utc)
 
@@ -254,11 +261,11 @@ class WorldModel:
 
     def _calcular_incerteza(self, ctx: WorldContext) -> float:
         """Incerteza (0-1, 1 = máxima) = 1 - completude ponderada por qualidade.
-        Repetição em dias distintos de uma anomalia ACIMA do limiar eleva só a
-        qualidade magnética (média da variação diurna), nunca via score próprio."""
+        Índice heurístico de qualidade, não incerteza probabilística calibrada.
+        Repetição não implica independência nem elimina viés instrumental."""
         comp = ctx.completude_dados
-        if ctx.espacial and getattr(ctx.espacial, 'anomalia_persistente', False):
-            comp += 0.2 * self._W_MAG
+        # Persistência é diagnóstico separado: não reduz incerteza sem calibração
+        # independente da repetibilidade e das interferências sistemáticas.
         return round(min(1.0, max(0.05, 1.0 - comp)), 3)
 
     def _calcular_synapse(self, ctx: WorldContext) -> float:
@@ -346,7 +353,9 @@ _MODELO_SINGLETON: Optional[WorldModel] = None
 
 
 async def processar_ponto(lat: float, lon: float, mag_nt: float, usar_ia: bool = True,
-                          timestamp: str = '', altitude_m: float = 0.0) -> WorldContext:
+                          timestamp: str = '', altitude_m: float = 0.0,
+                          variacao_diurna_nt: Optional[float] = None,
+                          leitura_id: Optional[str] = None) -> WorldContext:
     """Mantém um WorldModel por PROCESSO para que o buffer de micronivelamento e a
     memória espacial PERSISTAM entre requisições (antes recriava-se a cada chamada,
     zerando o buffer e a persistência temporal).
@@ -358,4 +367,5 @@ async def processar_ponto(lat: float, lon: float, mag_nt: float, usar_ia: bool =
     global _MODELO_SINGLETON
     if _MODELO_SINGLETON is None or _MODELO_SINGLETON.usar_ia != usar_ia:
         _MODELO_SINGLETON = WorldModel(usar_ia=usar_ia)
-    return await _MODELO_SINGLETON.processar(lat, lon, mag_nt, timestamp=timestamp, altitude_m=altitude_m)
+    return await _MODELO_SINGLETON.processar(lat, lon, mag_nt, timestamp=timestamp, altitude_m=altitude_m,
+                                            variacao_diurna_nt=variacao_diurna_nt, leitura_id=leitura_id)

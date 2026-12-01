@@ -68,6 +68,7 @@ class AnomaliaPontual:
             "baseline_nt": self.baseline_nt,
             "baseline_metodo": self.baseline_metodo,
             "confiavel": self.confiavel,
+            "diurna_corrigida": self.diurna_corrigida,
         }
 
 
@@ -84,13 +85,14 @@ def igrf_total_nt(lat: float, lon: float, altitude_m: float = 0.0,
                   data: Optional[datetime] = None) -> Optional[float]:
     """Intensidade total do IGRF (nT) no ponto/época, ou None se `ppigrf` ausente.
 
-    Cache por célula de ~1 km e por dia (a variação secular é de ~dezenas de nT/ano).
+    Cache por coordenadas, altitude e dia; sem degraus artificiais de ~1 km/100 m.
     """
     if _ppigrf is None:
         return None
     d = data or datetime.now(timezone.utc)
-    d = d.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
-    return _igrf_cache(round(lat, 2), round(lon, 2), round(max(altitude_m, 0.0) / 1000.0, 1), d.isoformat())
+    d = (d.astimezone(timezone.utc) if d.tzinfo else d).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+    # Coordenadas e altitude sem arredondamento grosseiro (inclui cotas negativas).
+    return _igrf_cache(lat, lon, altitude_m / 1000.0, d.isoformat())
 
 
 igrf_total_nt.cache_clear = _igrf_cache.cache_clear  # type: ignore[attr-defined]

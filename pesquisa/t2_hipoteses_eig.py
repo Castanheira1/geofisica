@@ -16,6 +16,12 @@ def prior(h, n, ampl=1.0):
     if h == 2: a, c, d = LU(60,250,n), LU(0.01,0.08,n), U(0.1,0.4,n)
     if h == 3: a, c, d = LU(60,250,n), LU(0.0005,0.005,n), U(-0.1,0.1,n)
     if h == 4: a, c, d = LU(30,120,n), LU(0.1,1.0,n), U(0.5,1.0,n); y0 = np.zeros(n)  # strike E-W cruza o perfil
+    # Modelo externo de esfera/cilindro: corpo precisa estar enterrado.
+    # Reamostragem de profundidade condicional evita observações dentro da fonte.
+    bad = z <= a
+    while np.any(bad):
+        z[bad] = LU(60/ampl, 500*ampl, int(bad.sum()))
+        bad = z <= a
     return a, c, d, z, x0, y0
 
 def obs_pts(xs, y=0.0):
@@ -69,11 +75,11 @@ def sorteia_verdade(h):
     return {key: predict(h, par_t, o, kind)[0] for key, (kind, o) in [("m1", ("m", P1))] + list(OPT.items())}
 
 
-def trial(strategy, htrue, tru, noise_k=1.0):
+def trial(strategy, htrue, tru, noise_k=1.0, ruido=None):
     nm, ng = SM*noise_k, SG*noise_k
     def dado(key):
         s = nm if key in ("m1", "mag_paralela") else ng
-        return tru[key] + rng.normal(0, s, tru[key].shape)
+        return tru[key] + s * (ruido[key] if ruido is not None else rng.standard_normal(tru[key].shape))
     d1 = dado("m1")
     lw = [loglik(pred["m1"][j], d1, SM) for j in range(5)]
     if strategy != "so_mag":
@@ -89,13 +95,15 @@ def trial(strategy, htrue, tru, noise_k=1.0):
 RES = {}
 NT = int(sys.argv[1]) if len(sys.argv) > 1 else 200
 htrues = rng.integers(0, 5, NT); TRUS = [sorteia_verdade(h) for h in htrues]
+# Ruído comum por cenário/opção: comparação pareada usa o mesmo levantamento inicial.
+RU = [{key: rng.standard_normal(v.shape) for key, v in tru.items()} for tru in TRUS]
 for noise_k, titulo in ((1.0, "ruido correto"), (2.0, "ruido REAL 2x o assumido (mis-especificacao)")):
     print(f"\n--- {titulo} | {NT} ensaios, 5 hipoteses ---")
     print(f"{'estrategia':14s} {'acerto MAP':>10s} {'log-score':>10s} {'P(verd)med':>10s} {'sobreconf.':>10s}")
     for s in ("so_mag", "mag_paralela", "grav_5", "grav_21", "aleatoria", "EIG"):
         acc = ls = pv = sc = 0; escolhas = {}; V = RES.setdefault((noise_k, s), ([], []))
-        for ht, tru in zip(htrues, TRUS):
-            p, opt = trial(s, ht, tru, noise_k=noise_k)
+        for ht, tru, ruido in zip(htrues, TRUS, RU):
+            p, opt = trial(s, ht, tru, noise_k=noise_k, ruido=ruido)
             V[0].append(float(p.argmax() == ht)); V[1].append(float(np.log(max(p[ht], 1e-6))))
             acc += p.argmax() == ht; ls += np.log(max(p[ht], 1e-6)); pv += p[ht]
             sc += (p.max() > 0.9) and (p.argmax() != ht)       # errou com >90% de certeza

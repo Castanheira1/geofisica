@@ -2,12 +2,19 @@
 
 from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Tuple
-from datetime import datetime
+from datetime import datetime, timezone
+from math import floor, isfinite
 import json
 from pathlib import Path
 
 # Anomalia residual mínima (|nT|) para uma célula contar como anomalia persistente.
 LIMIAR_ANOMALIA_NT = 50.0
+# Piso provisório de tolerância (nT), não especificação metrológica do sensor.
+TOLERANCIA_MIN_NT = 5.0
+
+
+def utc_naive(timestamp: datetime) -> datetime:
+    return timestamp.astimezone(timezone.utc).replace(tzinfo=None) if timestamp.tzinfo else timestamp
 
 
 @dataclass
@@ -64,22 +71,30 @@ class AnaliseEspacial:
     fator_confianca: float
 
 class MemoriaEspacial:
-    def __init__(self, resolucao: float = 0.001):
+    def __init__(self, resolucao: float = 0.001, tolerancia_nt: float = TOLERANCIA_MIN_NT):
+        if not isfinite(resolucao) or resolucao <= 0 or not isfinite(tolerancia_nt) or tolerancia_nt <= 0:
+            raise ValueError('resolução e tolerância devem ser positivas e finitas')
         self.resolucao = resolucao
+        self.tolerancia_nt = tolerancia_nt
         self.celulas: Dict[str, CelulaEspacial] = {}
     
     def _chave(self, lat: float, lon: float) -> str:
-        return f"{int(lat/self.resolucao)}_{int(lon/self.resolucao)}"
+        return f"{floor(lat/self.resolucao)}_{floor(lon/self.resolucao)}"
     
-    def registrar(self, id: str, lat: float, lon: float, mag_nt: float, synapse: float, tier: str):
+    def registrar(self, id: str, lat: float, lon: float, mag_nt: float, synapse: float, tier: str,
+                  timestamp: Optional[datetime] = None):
         chave = self._chave(lat, lon)
         if chave not in self.celulas:
-            lat_idx, lon_idx = int(lat/self.resolucao), int(lon/self.resolucao)
+            lat_idx, lon_idx = floor(lat/self.resolucao), floor(lon/self.resolucao)
             self.celulas[chave] = CelulaEspacial(
                 lat_idx*self.resolucao, (lat_idx+1)*self.resolucao,
                 lon_idx*self.resolucao, (lon_idx+1)*self.resolucao
             )
-        self.celulas[chave].adicionar(LeituraHistorica(id, datetime.utcnow(), lat, lon, mag_nt, synapse, tier))
+        cel = self.celulas[chave]
+        if any(l.id == id for l in cel.leituras):
+            return  # retry do mesmo identificador não vira evidência adicional
+        instante = utc_naive(timestamp or datetime.now(timezone.utc))
+        cel.adicionar(LeituraHistorica(id, instante, lat, lon, mag_nt, synapse, tier))
     
     def analisar(self, lat: float, lon: float, mag_atual: float, synapse_atual: float) -> AnaliseEspacial:
         chave = self._chave(lat, lon)
@@ -92,10 +107,20 @@ class MemoriaEspacial:
         media_syn = cel.media_synapse()
         total, dias = len(cel.leituras), cel.dias_distintos()
         
-        consistencia = max(0, 1 - abs(mag_atual - media_mag) / (std_mag * 3)) if std_mag > 0 else 0.8
+        escala = 3 * max(std_mag, self.tolerancia_nt)
+        consistencia = max(0.0, 1.0 - abs(mag_atual - media_mag) / escala)
         # Persistência = a MESMA anomalia medida em >= 2 dias distintos, estável e acima
         # do limiar. Não usa o synapse anterior (isso seria o sistema confirmando a si mesmo).
-        anomalia = dias >= 2 and abs(media_mag) >= LIMIAR_ANOMALIA_NT and consistencia >= 0.6
+        dias_mag = {}
+        for leitura in cel.leituras:
+            dias_mag.setdefault(leitura.timestamp.date(), []).append(leitura.mag_nt)
+        medias_dia = [sum(v) / len(v) for v in dias_mag.values()]
+        # Dias precisam concordar em polaridade e amplitude, não só na média global.
+        anomalia = (dias >= 2 and abs(mag_atual) >= LIMIAR_ANOMALIA_NT
+                    and consistencia >= 0.6
+                    and all(abs(v) >= LIMIAR_ANOMALIA_NT and v * mag_atual > 0
+                            and abs(v - mag_atual) <= max(3 * self.tolerancia_nt, 0.2 * abs(mag_atual))
+                            for v in medias_dia))
         
         if total >= 3:
             ordenadas = sorted(cel.leituras, key=lambda x: x.timestamp)

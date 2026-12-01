@@ -26,3 +26,6 @@ Erro horizontal mediano: regular 552 m, aleatório 512 m, adaptativo 41 m. p90 p
 ## t1 — diagnóstico do código antes das correções (histórico)
 
 Ver cabeçalho de `t1_confronto_codigo.py`; a regressão vive em `tests/test_correcoes.py`.
+
+
+> Nota de auditoria: resultados históricos anteriores à correção do pareamento de ruído, geometria de fontes e tratamento de ESS. Reexecutar os experimentos antes de usar esses números para comparar estratégias.
