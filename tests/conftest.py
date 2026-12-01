@@ -10,3 +10,18 @@ os.environ.pop("OPENAI_API_KEY", None)
 import geological_layers  # noqa: E402
 
 geological_layers.GeoSGBClient._typenames_cache = set()
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _estado_limpo():
+    """Estado global (memória espacial e WorldModel singleton) não vaza entre testes."""
+    import spatial_memory
+    import world_model
+    spatial_memory.memoria.celulas.clear()
+    world_model._MODELO_SINGLETON = None
+    yield
+    spatial_memory.memoria.celulas.clear()
+    world_model._MODELO_SINGLETON = None

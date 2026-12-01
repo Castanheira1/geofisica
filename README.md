@@ -83,3 +83,12 @@ Documentadas em `RELATORIO_TECNICO.md` §6:
   morto; o vivo é `opendata.sgb.gov.br/geoserver/ows`.
 - A geoquímica pública do SGB contém valores fisicamente impossíveis; o cliente descarta o
   implausível e registra o descarte, mas a causa-raiz segue por investigar (§5.3).
+
+
+## Auditoria adicional — aquisição e metrologia
+
+- A API exige timestamp ISO 8601 com fuso horário; normaliza em UTC. A memória usa a hora da aquisição e ignora retry com mesmo ID na célula.
+- `variacao_diurna_nt` é opcional e deve ser fornecida somente a partir de estação-base sincronizada e referenciada. Sem ela, a correção diurna continua ausente. Os campos de proveniência novos aparecem na resposta da API; não foram adicionados ao schema Supabase (migração futura).
+- `incerteza` e `confianca` são índices heurísticos de qualidade, não probabilidades calibradas; repetição não aumenta confiança automaticamente.
+- `instrumentacao.caracterizar_ruido` calcula PSD de Welch, densidade espectral e desvio de Allan em séries uniformemente amostradas de nT. Não substitui ensaio real de ruído, calibração, sincronização e verificação de anti-aliasing.
+- Experimentos em `pesquisa/`: verdade independente, ruído pareado, fontes enterradas e estações únicas. Quando ESS < 20, t3 recorre à exploração espacial maximin; isso não resolve a degeneração posterior. Resultados anteriores precisam ser reexecutados. Os tiers continuam provisórios até validação espacial com dados independentes.

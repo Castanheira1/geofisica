@@ -136,6 +136,11 @@ class MotorMetalogenico:
         if polaridade == "negativa" and anomalia_nt > amp_max:
             return 0.2
 
+        # Ausência de contraste não é evidência positiva de mineralização.
+        # 5 nT é piso provisório, deve ser calibrado com a instrumentação.
+        if amp <= 5.0:
+            return 0.5 if amp_min == 0 else 0.2
+
         # Score pela amplitude da anomalia dentro da faixa esperada.
         if amp_min <= amp <= amp_max:
             return 1.0

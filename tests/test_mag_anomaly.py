@@ -22,7 +22,7 @@ def test_baseline_local():
     janela = [24800, 24810, 24790, 24820, 24805, 24815, 24795, 24808, 25300]
     a = anomalia_residual(25300.0, janela_local_nt=janela)
     assert a.baseline_metodo == "regional_local"
-    assert a.confiavel is True
+    assert a.confiavel is False  # mediana de janela curta absorve anomalias largas
     # anomalia = 25300 - mediana(janela)
     assert a.anomalia_nt == 25300.0 - float(np.median(janela))
 

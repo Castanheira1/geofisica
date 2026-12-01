@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import hmac
+import math
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -60,12 +61,32 @@ class LeituraSensor(BaseModel):
     mag_nt: float
     altitude: Optional[float] = 0
     satellites: Optional[int] = 0
+    # Desvio temporal da estação-base sincronizada, não o campo total da base.
+    variacao_diurna_nt: Optional[float] = None
 
-    @field_validator("id", "timestamp")
+    @field_validator("id")
     @classmethod
     def _nao_vazio(cls, v: str) -> str:
         if not v or not str(v).strip():
             raise ValueError("campo obrigatório vazio")
+        return v
+
+    @field_validator("timestamp")
+    @classmethod
+    def _timestamp_valido(cls, v: str) -> str:
+        try:
+            d = datetime.fromisoformat(v.replace("Z", "+00:00"))
+            if d.tzinfo is None:
+                raise ValueError("timestamp exige fuso horário")
+            return d.astimezone(timezone.utc).isoformat()
+        except (ValueError, TypeError) as exc:
+            raise ValueError("timestamp ISO 8601 com fuso horário obrigatório") from exc
+
+    @field_validator("altitude", "variacao_diurna_nt")
+    @classmethod
+    def _finito(cls, v: Optional[float]) -> Optional[float]:
+        if v is not None and not math.isfinite(v):
+            raise ValueError("valor deve ser finito")
         return v
 
     @field_validator("latitude")
@@ -100,6 +121,9 @@ class ResultadoProcessado(BaseModel):
     filtrado_mag_nt: float
     anomalia_nt: Optional[float] = None
     anomalia_confiavel: bool = False
+    baseline_metodo: Optional[str] = None
+    baseline_diurna: bool = False
+    incerteza_tipo: str = 'indice_heuristico_nao_calibrado'
     cprm_litologia: Optional[str] = None
     cprm_cu_ppm: Optional[float] = None
     cprm_au_ppb: Optional[float] = None
@@ -145,7 +169,7 @@ async def salvar_no_supabase(resultado: ResultadoProcessado):
             resp = await client.post(
                 f"{config.SUPABASE_URL}/rest/v1/readings_processed",
                 headers=headers,
-                json=resultado.model_dump(),
+                json=resultado.model_dump(exclude={'baseline_metodo', 'baseline_diurna', 'incerteza_tipo'}),
             )
             if resp.status_code not in (200, 201):
                 logger.error("Supabase retornou %s ao salvar %s", resp.status_code, resultado.id)
@@ -184,6 +208,10 @@ async def processar_leitura(
             lon=leitura.longitude,
             mag_nt=leitura.mag_nt,
             usar_ia=config.USAR_IA,
+            timestamp=leitura.timestamp,
+            altitude_m=leitura.altitude or 0.0,
+            variacao_diurna_nt=leitura.variacao_diurna_nt,
+            leitura_id=leitura.id,
         )
         resumo = ctx.resumo()
 
@@ -196,6 +224,8 @@ async def processar_leitura(
             filtrado_mag_nt=resumo.get("filtrado_mag_nt", leitura.mag_nt),
             anomalia_nt=resumo.get("anomalia_nt"),
             anomalia_confiavel=resumo.get("anomalia_confiavel", False),
+            baseline_metodo=resumo.get("baseline_metodo"),
+            baseline_diurna=resumo.get("baseline_diurna", False),
             cprm_litologia=resumo.get("cprm_litologia"),
             cprm_cu_ppm=resumo.get("cprm_cu_ppm"),
             cprm_au_ppb=resumo.get("cprm_au_ppb"),
