@@ -3,7 +3,7 @@ import numpy as np, sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fisica import esfera, cilindro_EW
 rng = np.random.default_rng(1)
-K = 1500; SM, SG = 5.0, 0.05            # ruido mag (nT) e grav (mGal)
+K = int(sys.argv[2]) if len(sys.argv) > 2 else 1500; SM, SG = 5.0, 0.05            # ruido mag (nT) e grav (mGal)
 H = ["IOCG_mag", "IOCG_hem", "Mafica", "Fundo", "BIF"]
 LU = lambda lo, hi, n: np.exp(rng.uniform(np.log(lo), np.log(hi), n))
 U = lambda lo, hi, n: rng.uniform(lo, hi, n)
@@ -63,11 +63,17 @@ def eig(lw, opt, M=30):
         Hs.append(entropia(post(lw2)))
     return H0 - np.mean(Hs)
 
-def trial(strategy, htrue, k, mis=False, noise_k=1.0):
+def sorteia_verdade(h):
+    """Verdade INDEPENDENTE das particulas de inferencia: parametros novos, predicao propria."""
+    par_t = prior(h, 1)
+    return {key: predict(h, par_t, o, kind)[0] for key, (kind, o) in [("m1", ("m", P1))] + list(OPT.items())}
+
+
+def trial(strategy, htrue, tru, noise_k=1.0):
     nm, ng = SM*noise_k, SG*noise_k
     def dado(key):
         s = nm if key in ("m1", "mag_paralela") else ng
-        return pred[key][htrue][k] + rng.normal(0, s, pred[key][htrue][k].shape)
+        return tru[key] + rng.normal(0, s, tru[key].shape)
     d1 = dado("m1")
     lw = [loglik(pred["m1"][j], d1, SM) for j in range(5)]
     if strategy != "so_mag":
@@ -82,14 +88,14 @@ def trial(strategy, htrue, k, mis=False, noise_k=1.0):
 
 RES = {}
 NT = int(sys.argv[1]) if len(sys.argv) > 1 else 200
-htrues = rng.integers(0, 5, NT); ks = rng.integers(0, K, NT)
+htrues = rng.integers(0, 5, NT); TRUS = [sorteia_verdade(h) for h in htrues]
 for noise_k, titulo in ((1.0, "ruido correto"), (2.0, "ruido REAL 2x o assumido (mis-especificacao)")):
     print(f"\n--- {titulo} | {NT} ensaios, 5 hipoteses ---")
     print(f"{'estrategia':14s} {'acerto MAP':>10s} {'log-score':>10s} {'P(verd)med':>10s} {'sobreconf.':>10s}")
     for s in ("so_mag", "mag_paralela", "grav_5", "grav_21", "aleatoria", "EIG"):
         acc = ls = pv = sc = 0; escolhas = {}; V = RES.setdefault((noise_k, s), ([], []))
-        for ht, k in zip(htrues, ks):
-            p, opt = trial(s, ht, k, noise_k=noise_k)
+        for ht, tru in zip(htrues, TRUS):
+            p, opt = trial(s, ht, tru, noise_k=noise_k)
             V[0].append(float(p.argmax() == ht)); V[1].append(float(np.log(max(p[ht], 1e-6))))
             acc += p.argmax() == ht; ls += np.log(max(p[ht], 1e-6)); pv += p[ht]
             sc += (p.max() > 0.9) and (p.argmax() != ht)       # errou com >90% de certeza
@@ -106,6 +112,6 @@ print("\nConfusao MAP com so_mag (linhas=verdade, colunas=previsto) ruido corret
 C = np.zeros((5, 5))
 for ht in range(5):
     for _ in range(40):
-        p, _ = trial("so_mag", ht, rng.integers(0, K)); C[ht, p.argmax()] += 1
+        p, _ = trial("so_mag", ht, sorteia_verdade(ht)); C[ht, p.argmax()] += 1
 print("            " + " ".join(f"{h[:8]:>8s}" for h in H))
 for i in range(5): print(f"{H[i]:11s} " + " ".join(f"{C[i,j]/40:8.2f}" for j in range(5)))
