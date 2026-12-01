@@ -222,3 +222,38 @@ def test_repetir_leitura_no_mesmo_ponto_nao_sobe_score_nem_derruba_incerteza():
         world_model.obter_contexto_geologico = orig
     assert all(r.synapse_ajustado <= r.synapse_index + 1e-9 for r in res)
     assert res[-1].incerteza >= res[0].incerteza - 1e-9
+
+
+# ------------------------------------------- diurna por leitura (achado do revisor)
+def _serie_diurna(leituras):
+    model = WorldModel(usar_ia=False)
+    async def fake(la, lo):
+        return _geo()
+    orig_g, orig_i = world_model.obter_contexto_geologico, world_model.igrf_total_nt
+    world_model.obter_contexto_geologico = fake
+    world_model.igrf_total_nt = lambda *a, **k: 25000.0
+    try:
+        for i, (campo, diu) in enumerate(leituras):
+            ctx = asyncio.run(model.processar(-6.06, -50.18, float(campo), timestamp=f"2026-06-01T12:0{i}:00Z",
+                                              variacao_diurna_nt=diu, leitura_id=f"r{i}"))
+    finally:
+        world_model.obter_contexto_geologico, world_model.igrf_total_nt = orig_g, orig_i
+    return ctx
+
+
+def test_diurna_aplicada_a_cada_leitura_antes_do_filtro():
+    # anomalia verdadeira constante = 200 nT; a base varia só na última leitura (+30)
+    ctx = _serie_diurna([(25200, 0.0)] * 4 + [(25230, 30.0)])
+    assert abs(ctx.anomalia_nt - 200.0) < 1e-6
+    assert ctx.baseline_diurna is True
+
+
+def test_diurna_variando_entre_leituras_nao_distorce():
+    # base sobe 0,10,20,30,40: campo medido = 25200 + diurna; anomalia verdadeira 200
+    ctx = _serie_diurna([(25200 + d, float(d)) for d in (0, 10, 20, 30, 40)])
+    assert abs(ctx.anomalia_nt - 200.0) < 1e-6
+
+
+def test_buffer_misto_nao_declara_corrigido():
+    ctx = _serie_diurna([(25200, None)] * 4 + [(25230, 30.0)])
+    assert ctx.baseline_diurna is False

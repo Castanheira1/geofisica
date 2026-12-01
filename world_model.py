@@ -91,18 +91,24 @@ class WorldModel:
         self.usar_ia = usar_ia
         self.preprocessor = MagPreProcessor()
         self.buffer_pontos = [] # Para micronivelamento em tempo real
-    
+        self._corrigidos: List[bool] = []  # paralelo ao buffer: leitura teve correção diurna?
+
     async def processar(self, lat: float, lon: float, mag_nt: float, timestamp: str = '',
                         altitude_m: float = 0.0, variacao_diurna_nt: Optional[float] = None,
                         leitura_id: Optional[str] = None) -> WorldContext:
         instante = self._data_da_leitura(timestamp)
         # 1. Pré-processamento e Filtragem
         # Adiciona ao buffer para análise de contexto local
-        ponto_atual = MagPoint(id=leitura_id or f"TMP-{instante.isoformat()}", latitude=lat, longitude=lon, mag_nt=mag_nt)
+        # A variação diurna é subtraída de CADA leitura, com a sua própria correção
+        # sincronizada, ANTES de entrar no buffer e no filtro. Subtrair só a correção
+        # da leitura atual do campo já filtrado mistura leituras de instantes diferentes.
+        mag_corr = mag_nt - (variacao_diurna_nt or 0.0)
+        ponto_atual = MagPoint(id=leitura_id or f"TMP-{instante.isoformat()}", latitude=lat, longitude=lon, mag_nt=mag_corr)
         self.buffer_pontos.append(ponto_atual)
-        
+        self._corrigidos.append(variacao_diurna_nt is not None)
+
         # Se tivermos pontos suficientes, aplicamos micronivelamento
-        mag_filtrado = mag_nt
+        mag_filtrado = mag_corr
         if len(self.buffer_pontos) >= 5:
             # Remove spikes e aplica filtro de mediana no buffer local
             pontos_limpos = self.preprocessor.remover_spikes(self.buffer_pontos)
@@ -122,6 +128,7 @@ class WorldModel:
             # Mantém buffer pequeno para performance
             if len(self.buffer_pontos) > 50:
                 self.buffer_pontos.pop(0)
+                self._corrigidos.pop(0)
 
         # 1b. Anomalia RESIDUAL = campo - IGRF. O IGRF (ppigrf) é o baseline confiável.
         # Sem ele, cai-se na mediana local do buffer, que NÃO é confiável: ela
@@ -129,8 +136,11 @@ class WorldModel:
         # A variação diurna só é subtraída se houver base; senão fica sinalizada.
         igrf = igrf_total_nt(lat, lon, altitude_m, instante)
         janela = [p.mag_nt for p in self.buffer_pontos]
+        # Só se declara "corrigido" se TODAS as leituras da janela do filtro foram
+        # corrigidas; a correção em si já foi aplicada acima (por isso 0.0 aqui).
+        corrigida = all(self._corrigidos[-5:])
         anomalia = anomalia_residual(mag_filtrado, baseline_nt=igrf, janela_local_nt=janela,
-                                    variacao_diurna_nt=variacao_diurna_nt)
+                                    variacao_diurna_nt=0.0 if corrigida else None)
 
         ctx = WorldContext(
             latitude=lat,
