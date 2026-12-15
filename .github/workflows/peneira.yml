@@ -1,0 +1,35 @@
+name: Peneira Geofísica
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  validar:
+    name: Peneira - regra e regressão
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validar usando a regra da base
+        env:
+          APP_ENV: development
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if git cat-file -e "$BASE_SHA:.peneira/validar.mjs" 2>/dev/null; then
+            git show "$BASE_SHA:.peneira/validar.mjs" > "$RUNNER_TEMP/peneira.mjs"
+          else
+            cp .peneira/validar.mjs "$RUNNER_TEMP/peneira.mjs"
+          fi
+          node "$RUNNER_TEMP/peneira.mjs" validar "$BASE_SHA" "$HEAD_SHA"
